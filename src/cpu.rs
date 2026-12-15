@@ -308,6 +308,22 @@ impl Cpu {
             self.sound_timer -= 1;
         }
     }
+    /// Сбрасывает состояние процессора на месте без создания нового экземпляра `Cpu`:
+    /// очищает память, экран, стек, регистры и таймеры, возвращает `pc` в `0x200`
+    /// и заново загружает встроенный шрифт.
+    pub fn reset(&mut self) {
+        self.i = 0;
+        self.v.fill(0);
+        self.keypad.fill(false);
+        self.display.fill(false);
+        self.sp = 0;
+        self.pc = 0x200;
+        self.memory.fill(0);
+        self.stack.fill(0);
+        self.delay_timer= 0;
+        self.sound_timer = 0;
+
+    }
 }
 #[cfg(test)]
 mod tests {

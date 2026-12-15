@@ -5,6 +5,12 @@
 use core::panic::PanicInfo;
 use chip8_core::cpu::Cpu;
 static GAMES: [&[u8]; 4] = [include_bytes!("../../roms/Tetris.ch8"), include_bytes!("../../roms/Pong.ch8"), include_bytes!("../../roms/Invaders.ch8"), include_bytes!("../../roms/Brix.ch8")];
+static CONTROLS: [&[u8]; 4] = [
+    b"TETRIS: [Q] Rotate  [W] Left  [E] Right  [A] Drop   ",
+    b"PONG: P1 [1/Q] Up/Down  |  P2 [4/R] Up/Down         ",
+    b"INVADERS: [Q] Left  [E] Right  [W] Start / Shoot    ",
+    b"BRIX: [Q] Left  [E] Right                           ",
+];
 // Обработчик паники: на голом железе при критической ошибке просто вешаем ядро.
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -18,19 +24,30 @@ pub extern "C" fn rust_main() -> !{
     cpu.load_rom(GAMES[0]);
     unsafe {
         clear_screen(vga);
+        draw_border(vga);
+        draw_text(vga, 29, 1, b"CHIP-8 BARE-METAL OS", 0x0F);
+        draw_text(vga, 16, 22, b"[5] TETRIS   [6] PONG   [7] INVADERS   [8] BRIX", 0x0E);
+        draw_text(vga, 14, 23, CONTROLS[0], 0x07);
+        init_speaker();
     }
     loop {
-       unsafe {poll_keyboard(&mut cpu);}
+       unsafe {poll_keyboard(&mut cpu, vga);}
         for _ in 0..10 {cpu.tick();}
         cpu.tick_timer();
+        unsafe { set_speaker(cpu.sound_timer > 0); }
         unsafe{
             render_display(vga, &cpu.display);
         }
         for _ in 0..50000 {core::hint::spin_loop();}
     }
 }
-// Заполняет весь текстовый буфер VGA (80 столбцов × 25 строк = 2000 ячеек)
-// пробелами, чтобы стереть сообщения SeaBIOS и GRUB.
+/// Заполняет весь текстовый буфер VGA (`80 × 25` ячеек) пробелами,
+/// очищая экран от сообщений BIOS и загрузчика GRUB.
+///
+/// # Safety
+///
+/// Указатель `vga` должен указывать на валидный буфер текстовой видеопамяти VGA (`0xb8000`)
+/// размером не менее 4000 байт.
 unsafe fn clear_screen(vga: *mut u8){
     for i in 0..4000{
         if i%2==0{
@@ -41,8 +58,38 @@ unsafe fn clear_screen(vga: *mut u8){
         }
     }
 }
-// Упаковывает экран CHIP-8 (64×32) в матрицу 64×16 символов псевдографики CP437
-// и выводит её по центру VGA-экрана (80×25).
+unsafe fn draw_text(vga: *mut u8, x: usize, y: usize, text: &[u8], color: u8) {
+    for (i, &byte) in text.iter().enumerate() {
+        let idx = y*80 + (x+i);
+        vga.add(idx*2).write_volatile(byte);
+        vga.add(idx*2+1).write_volatile(color);
+    }
+}
+unsafe fn draw_border(vga: *mut u8) {
+    for x in 8..72{
+        draw_text(vga, x, 3, &[0xCD], 0x0B);
+        draw_text(vga, x, 20, &[0xCD], 0x0B);
+
+    }
+    for y in 4..20{
+        draw_text(vga, 7, y, &[0xBA], 0x0B);
+        draw_text(vga, 72, y, &[0xBA], 0x0B);
+    }
+
+    draw_text(vga, 7, 3, &[0xC9], 0x0B);
+    draw_text(vga, 72, 3, &[0xBB], 0x0B);
+    draw_text(vga, 7, 20, &[0xC8], 0x0B);
+    draw_text(vga, 72, 20, &[0xBC], 0x0B);
+
+}
+
+
+/// Отрисовывает буфер экрана CHIP-8 (`64 × 32`) в текстовый режим VGA (`80 × 25`)
+/// по центру экрана, упаковывая по 2 вертикальных пикселя в один символ CP437.
+///
+/// # Safety
+///
+/// Указатель `vga` должен указывать на валидный буфер текстовой видеопамяти VGA (`0xb8000`).
 unsafe fn render_display(vga: *mut u8, display: &[bool; 64*32]){
     let offset_x =8;
     let offset_y =4;
@@ -108,18 +155,25 @@ fn scancode(code: u8) -> Option<usize>{
         _ => None,
     }
 }
-unsafe fn poll_keyboard(cpu: &mut Cpu){
+/// Вычитывает все доступные скан-коды из контроллера PS/2,
+/// обновляет состояние клавиш CHIP-8 и обрабатывает переключение ROM-ов (`5–8`).
+///
+/// # Safety
+///
+/// Выполняет прямое чтение из аппаратных портов ввода-вывода `0x64` и `0x60`.
+unsafe fn poll_keyboard(cpu: &mut Cpu, vga: *mut u8) {
     while unsafe {inb(0x64)}&1 != 0{
         let raw = unsafe{ inb(0x60)};
         let pressed = ( raw & 0x80) == 0;
         let key_code = raw & 0x7F;
         if pressed {
-            if key_code >= 0x3B && key_code <= 0x3E{
-                let game_idx = (key_code - 0x3B) as usize;
+            if key_code >= 0x06 && key_code <= 0x09{
+                let game_idx = (key_code - 0x06) as usize;
 
-                *cpu = Cpu::new();
+                cpu.reset();
 
                 cpu.load_rom(GAMES[game_idx]);
+                draw_text(vga, 14, 23, CONTROLS[game_idx], 0x07);
                 continue;
             }
         }
@@ -127,6 +181,51 @@ unsafe fn poll_keyboard(cpu: &mut Cpu){
             cpu.keypad[index] = pressed;
         }
 
+    }
+}
+/// Записывает один байт в указанный порт ввода-вывода x86.
+///
+/// # Safety
+///
+/// Вызывающий код должен гарантировать, что `port` является валидным портом I/O.
+unsafe fn outb(port: u16, value: u8) {
+    unsafe {
+        core::arch::asm!(
+        "out dx, al",
+        in("dx") port,
+        in("al") value,
+        options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Настраивает канал 2 таймера PIT (8253/8254) на генерацию сигнала ~440 Гц для PC Speaker.
+///
+/// # Safety
+///
+/// Выполняет прямую запись в аппаратные порты таймера PIT (`0x43`, `0x42`).
+unsafe fn init_speaker() {
+    let divisor: u16 = (1_193_180u32 / 440) as u16;
+    unsafe {
+        outb(0x43, 0xB6);
+        outb(0x42, (divisor & 0xFF) as u8);
+        outb(0x42, (divisor >> 8) as u8);
+    }
+}
+
+/// Включает или выключает звук PC Speaker через порт контроллера `0x61`.
+///
+/// # Safety
+///
+/// Выполняет чтение и запись в аппаратный порт `0x61`.
+unsafe fn set_speaker(on: bool) {
+    unsafe {
+        let tmp = inb(0x61);
+        if on {
+            outb(0x61, tmp | 0x03);
+        } else {
+            outb(0x61, tmp & 0xFC);
+        }
     }
 }
 
